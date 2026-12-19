@@ -1,0 +1,192 @@
+--- /usr/share/omarchy/shell/plugins/lock/LockView.qml	2026-12-04 23:00:39.000000000 +0300
++++ /home/nahomw/.config/omarchy/plugins/nahomw.lock/LockView.qml	2026-12-19 19:28:37.936067894 +0300
+@@ -14,6 +14,10 @@
+   property size wallpaperDecodeSize: Qt.size(0, 0)
+   property bool fingerprintConfigured: false
+   property bool fingerprintUnavailable: false
++  // idle | ready | scanning | retry | failed | matched
++  property string fingerprintState: "idle"
++  property string fingerprintHintKey: ""
++  property int fingerprintFeedbackSeq: 0
+   property bool authenticatingPassword: false
+   property string failureMessage: ""
+   property int failedAttempts: 0
+@@ -23,7 +27,16 @@
+   property bool syncingPasswordText: false
+   property bool viewReady: false
+ 
++  Commons.Translations {
++    id: lockStrings
++    directory: Qt.resolvedUrl("i18n")
++  }
++
+   readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
++  readonly property bool fingerprintScanning: fingerprintConfigured && !fingerprintUnavailable && fingerprintState === "scanning"
++  readonly property bool fingerprintError: fingerprintConfigured && !fingerprintUnavailable && (fingerprintState === "retry" || fingerprintState === "failed")
++  readonly property bool fingerprintMatched: fingerprintConfigured && !fingerprintUnavailable && fingerprintState === "matched"
++  readonly property string fingerprintHintText: fingerprintHintKey.length > 0 ? lockStrings.t(fingerprintHintKey) : ""
+   readonly property int fieldWidth: 381
+   readonly property int fieldHeight: 67
+   readonly property int outlineThickness: 3
+@@ -95,6 +108,15 @@
+   onInputEnabledChanged: {
+     if (inputEnabled) Qt.callLater(forcePasswordFocus)
+   }
++  onFingerprintFeedbackSeqChanged: {
++    if (!viewReady) return
++    if (fingerprintFeedbackSeq > 0 && !Style.reduceMotion) {
++      fpShakeAnimation.restart()
++    } else {
++      fpShakeAnimation.stop()
++      fpShakeTransform.x = 0
++    }
++  }
+ 
+   // A VT switch, which the NVIDIA driver forces around every suspend, takes the
+   // keyboard away and Qt drops the field's focus with it. Nothing gives it back
+@@ -255,23 +277,104 @@
+ 
+       // Fingerprint hint pinned inside the field's right edge when a sensor is
+       // enrolled, so the user knows they can touch to unlock instead of typing.
+-      // Matches hyprlock, which draws its fingerprint icon in the same spot.
+-      // A reader the shell cannot reach crosses out rather than disappears, so
+-      // it stops inviting touches that can never unlock.
+-      Text {
+-        id: fingerprintIcon
+-        objectName: "fingerprintIndicator"
+-        textFormat: Text.PlainText
++      // Lights up with a subtle pulse ring while scanning a finger, micro-shakes
++      // on mismatch/re-center, and crosses out if the reader is unreachable.
++      Item {
++        id: fingerprintSlot
+         anchors.right: parent.right
+         anchors.rightMargin: inputField.borderRight + 18
+         anchors.verticalCenter: parent.verticalCenter
++        width: fingerprintIcon.implicitWidth
++        height: fingerprintIcon.implicitHeight
+         visible: root.fingerprintConfigured
+-        text: root.fingerprintUnavailable ? "󰺱" : "󰈷"
+-        color: root.fingerprintUnavailable ? Commons.Color.lock.textError : Commons.Color.lock.placeholder
+-        font.family: Style.font.family
+-        font.pixelSize: Math.round(root.fieldFontSize * 1.1)
+-        horizontalAlignment: Text.AlignHCenter
+-        verticalAlignment: Text.AlignVCenter
++
++        transform: Translate {
++          id: fpShakeTransform
++
++          SequentialAnimation on x {
++            id: fpShakeAnimation
++            running: false
++            NumberAnimation { to: -5; duration: Style.duration(40); easing.type: Easing.OutQuad }
++            NumberAnimation { to: 5; duration: Style.duration(55); easing.type: Easing.InOutSine }
++            NumberAnimation { to: -3; duration: Style.duration(45); easing.type: Easing.InOutSine }
++            NumberAnimation { to: 0; duration: Style.duration(40); easing.type: Easing.OutQuad }
++          }
++        }
++
++        // Expanding ring pulse shown only while a finger is actively touching
++        // the sensor, respecting Style.reduceMotion and Style.duration.
++        Rectangle {
++          id: scanRing
++          anchors.centerIn: fingerprintIcon
++          width: Math.max(fingerprintIcon.implicitWidth, fingerprintIcon.implicitHeight) + 10
++          height: width
++          radius: width / 2
++          color: "transparent"
++          border.width: 2
++          border.color: Commons.Color.lock.borderActive
++          visible: root.fingerprintScanning && !Style.reduceMotion
++          opacity: 0
++          scale: 0.95
++
++          SequentialAnimation {
++            running: scanRing.visible
++            loops: Animation.Infinite
++            ParallelAnimation {
++              NumberAnimation {
++                target: scanRing
++                property: "scale"
++                from: 0.95
++                to: 1.42
++                duration: Style.duration(280)
++                easing.type: Easing.OutCubic
++              }
++              SequentialAnimation {
++                NumberAnimation {
++                  target: scanRing
++                  property: "opacity"
++                  from: 0.0
++                  to: 0.55
++                  duration: Style.duration(90)
++                  easing.type: Easing.OutCubic
++                }
++                NumberAnimation {
++                  target: scanRing
++                  property: "opacity"
++                  from: 0.55
++                  to: 0.0
++                  duration: Style.duration(190)
++                  easing.type: Easing.OutCubic
++                }
++              }
++            }
++            PauseAnimation { duration: Style.duration(240) }
++          }
++        }
++
++        Text {
++          id: fingerprintIcon
++          objectName: "fingerprintIndicator"
++          textFormat: Text.PlainText
++          anchors.centerIn: parent
++          text: root.fingerprintUnavailable ? "󰺱" : "󰈷"
++          color: root.fingerprintUnavailable || root.fingerprintError
++            ? Commons.Color.lock.textError
++            : (root.fingerprintScanning || root.fingerprintMatched
++              ? Commons.Color.lock.borderActive
++              : Commons.Color.lock.placeholder)
++          font.family: Style.font.family
++          font.pixelSize: Math.round(root.fieldFontSize * 1.1)
++          horizontalAlignment: Text.AlignHCenter
++          verticalAlignment: Text.AlignVCenter
++          scale: root.fingerprintScanning ? 1.06 : 1.0
++
++          Behavior on color {
++            ColorAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
++          }
++          Behavior on scale {
++            NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
++          }
++        }
+       }
+     }
+ 
+@@ -292,5 +395,27 @@
+       font.italic: true
+       horizontalAlignment: Text.AlignHCenter
+     }
++
++    // Brief feedback shown only when a touch needs re-centering or fails to
++    // match; stays hidden during idle/ready so the layout stays minimal.
++    Text {
++      objectName: "fingerprintFeedbackNotice"
++      textFormat: Text.PlainText
++      anchors.top: inputField.bottom
++      anchors.topMargin: 18
++      anchors.horizontalCenter: inputField.horizontalCenter
++      visible: opacity > 0.01 && root.fingerprintConfigured && !root.fingerprintUnavailable
++      opacity: root.fingerprintHintText.length > 0 ? 1.0 : 0.0
++      text: root.fingerprintHintText
++      color: root.fingerprintError ? Commons.Color.lock.textError : Commons.Color.lock.placeholder
++      font.family: Style.font.family
++      font.pixelSize: Style.font.heading
++      font.italic: true
++      horizontalAlignment: Text.AlignHCenter
++
++      Behavior on opacity {
++        NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
++      }
++    }
+   }
+ }

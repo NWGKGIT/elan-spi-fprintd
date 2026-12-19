@@ -246,3 +246,46 @@ func TestProbeInitAndCaptureSwipe(t *testing.T) {
 		t.Fatalf("PGM round-trip mismatch")
 	}
 }
+
+func TestCapturePressFullArea(t *testing.T) {
+	bgVal := uint16(3000)
+	var frames [][]uint16
+	// 1 background frame after calibration
+	frames = append(frames, makeUniformFrame(bgVal))
+	// 2 empty frames
+	frames = append(frames, makeUniformFrame(bgVal-50), makeUniformFrame(bgVal-50))
+	// 2 debounce + 3 settled full-pad ridge frames
+	for i := 0; i < 6; i++ {
+		frames = append(frames, makeRidgeFrame(bgVal, 0))
+	}
+	// 3 empty frames for finger lift
+	for i := 0; i < 3; i++ {
+		frames = append(frames, makeUniformFrame(bgVal-50))
+	}
+
+	mock := newMockEFSA80SC(frames)
+	drv := NewDriver(mock, mock, hw.Rotation90Right)
+	drv.resetDelay = 0
+	drv.frameDelay = 0
+	drv.pollDelay = 0
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := drv.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	var events []CaptureEvent
+	img, err := drv.Capture(ctx, func(ev CaptureEvent) {
+		events = append(events, ev)
+	})
+	if err != nil {
+		t.Fatalf("Capture (press): %v", err)
+	}
+	if img.Width != 80 || img.Height != 80 {
+		t.Fatalf("expected 80x80 press image, got %dx%d", img.Width, img.Height)
+	}
+	if len(events) != 2 || events[0] != EventFingerPresent || events[1] != EventFingerRemoved {
+		t.Fatalf("unexpected events: %v", events)
+	}
+}

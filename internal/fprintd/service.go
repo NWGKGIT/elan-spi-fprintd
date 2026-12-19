@@ -24,8 +24,8 @@ const (
 	ManagerIface = "net.reactivated.Fprint.Manager"
 	DeviceIface  = "net.reactivated.Fprint.Device"
 
-	DefaultEnrollStages = 7
-	MinKeypoints        = 15
+	DefaultEnrollStages = 15
+	MinKeypoints        = 55
 )
 
 // Standard freedesktop fprintd D-Bus error names.
@@ -43,7 +43,7 @@ const (
 // Sensor abstracts the ELAN SPI driver for D-Bus testing and lifecycle management.
 type Sensor interface {
 	Init(ctx context.Context) error
-	CaptureSwipe(ctx context.Context, onEvent func(elanspi.CaptureEvent)) (*elanspi.Image, error)
+	Capture(ctx context.Context, onEvent func(elanspi.CaptureEvent)) (*elanspi.Image, error)
 	Close() error
 }
 
@@ -73,6 +73,7 @@ type Config struct {
 	Threshold int
 	Stages    int
 	DevName   string
+	ScanType  string
 }
 
 // NewService constructs a D-Bus fprintd-compatible service.
@@ -86,6 +87,9 @@ func NewService(conn *dbus.Conn, cfg Config) (*Service, error) {
 	if cfg.DevName == "" {
 		cfg.DevName = "ELAN SPI Embedded Fingerprint Sensor"
 	}
+	if cfg.ScanType == "" {
+		cfg.ScanType = "press"
+	}
 
 	svc := &Service{
 		conn:      conn,
@@ -95,8 +99,9 @@ func NewService(conn *dbus.Conn, cfg Config) (*Service, error) {
 		stages:    cfg.Stages,
 	}
 	svc.dev = &Device{
-		svc:     svc,
-		devName: cfg.DevName,
+		svc:      svc,
+		devName:  cfg.DevName,
+		scanType: cfg.ScanType,
 	}
 	return svc, nil
 }
@@ -127,7 +132,7 @@ func (s *Service) Export() error {
 				Emit:     prop.EmitTrue,
 			},
 			"scan-type": {
-				Value:    "swipe",
+				Value:    s.dev.scanType,
 				Writable: false,
 				Emit:     prop.EmitTrue,
 			},
@@ -244,9 +249,10 @@ func (m *Manager) GetDefaultDevice() (dbus.ObjectPath, *dbus.Error) {
 
 // Device exports net.reactivated.Fprint.Device.
 type Device struct {
-	svc     *Service
-	devName string
-	props   *prop.Properties
+	svc      *Service
+	devName  string
+	scanType string
+	props    *prop.Properties
 
 	mu           sync.Mutex
 	claimedBy    dbus.Sender
@@ -536,15 +542,23 @@ func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Senso
 		if ctx.Err() != nil {
 			return
 		}
-		img, err := sensor.CaptureSwipe(ctx, func(ev elanspi.CaptureEvent) {
+		img, err := sensor.Capture(ctx, func(ev elanspi.CaptureEvent) {
 			d.setProp("finger-present", ev == elanspi.EventFingerPresent)
 		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, elanspi.ErrFingerNotCentered) {
+				d.emit("VerifyStatus", "verify-finger-not-centered", false)
+				continue
+			}
 			if errors.Is(err, elanspi.ErrSwipeTooShort) {
-				d.emit("VerifyStatus", "verify-swipe-too-short", false)
+				if d.scanType == "press" {
+					d.emit("VerifyStatus", "verify-retry-scan", false)
+				} else {
+					d.emit("VerifyStatus", "verify-swipe-too-short", false)
+				}
 				continue
 			}
 			log.Printf("elan-spi-fprintd: verify capture error: %v", err)
@@ -562,7 +576,7 @@ func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Senso
 		bestFinger := ""
 		for finger, tpls := range enrolled {
 			for _, tpl := range tpls {
-				score := sigfm.MatchScore(probe, tpl)
+				score := sigfm.MatchScoreSymmetric(probe, tpl)
 				if score > bestScore {
 					bestScore = score
 					bestFinger = finger
@@ -667,15 +681,23 @@ func (d *Device) runEnroll(ctx context.Context, done chan struct{}, sensor Senso
 		if ctx.Err() != nil {
 			return
 		}
-		img, err := sensor.CaptureSwipe(ctx, func(ev elanspi.CaptureEvent) {
+		img, err := sensor.Capture(ctx, func(ev elanspi.CaptureEvent) {
 			d.setProp("finger-present", ev == elanspi.EventFingerPresent)
 		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, elanspi.ErrFingerNotCentered) {
+				d.emit("EnrollStatus", "enroll-finger-not-centered", false)
+				continue
+			}
 			if errors.Is(err, elanspi.ErrSwipeTooShort) {
-				d.emit("EnrollStatus", "enroll-swipe-too-short", false)
+				if d.scanType == "press" {
+					d.emit("EnrollStatus", "enroll-retry-scan", false)
+				} else {
+					d.emit("EnrollStatus", "enroll-swipe-too-short", false)
+				}
 				continue
 			}
 			log.Printf("elan-spi-fprintd: enroll capture error: %v", err)

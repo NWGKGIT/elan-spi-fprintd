@@ -591,6 +591,20 @@ func (d *Driver) captureOld(ctx context.Context) ([]uint16, error) {
 	return out, nil
 }
 
+// Capture captures one fingerprint image using press mode on square area
+// sensors (such as eFSA80SC 80x80) or swipe mode on narrow strip sensors.
+func (d *Driver) Capture(ctx context.Context, onEvent func(CaptureEvent)) (*Image, error) {
+	if !d.initialized {
+		if err := d.Init(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if d.sensor.Width == d.sensor.Height {
+		return d.CapturePress(ctx, 3, onEvent)
+	}
+	return d.CaptureSwipe(ctx, onEvent)
+}
+
 // CaptureSwipe waits for a finger swipe, captures and stitches the swipe frames,
 // and waits for finger removal before returning the standardized grayscale image.
 func (d *Driver) CaptureSwipe(ctx context.Context, onEvent func(CaptureEvent)) (*Image, error) {
