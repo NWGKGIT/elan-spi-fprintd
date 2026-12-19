@@ -1,0 +1,199 @@
+--- /usr/share/omarchy/shell/plugins/lock/Service.qml	2026-12-04 23:00:39.000000000 +0300
++++ /home/nahomw/.config/omarchy/plugins/nahomw.lock/Service.qml	2026-12-19 19:28:38.060066353 +0300
+@@ -25,6 +25,11 @@
+   property bool fingerprintAuthenticating: false
+   property bool passwordPamConfigured: false
+   property bool fingerprintConfigured: false
++  property string fingerprintState: "idle"
++  property string fingerprintHintKey: ""
++  property int fingerprintFeedbackSeq: 0
++  property string previewFingerprintState: ""
++  property string previewFingerprintHintKey: ""
+   property int fingerprintUnreachedStreak: 0
+   property bool fingerprintAttemptReachedDevice: false
+   property bool fingerprintAttemptFastError: false
+@@ -205,6 +210,10 @@
+     failedAttempts = 0
+     authenticatingPassword = false
+     fingerprintAuthenticating = false
++    fingerprintState = "idle"
++    fingerprintHintKey = ""
++    fingerprintFeedbackSeq = 0
++    fingerprintHintTimer.stop()
+     fingerprintUnreachedStreak = 0
+     fingerprintAttemptFastError = false
+     fingerprintAttemptPromptedAtMs = 0
+@@ -438,6 +447,43 @@
+     fingerprintAttemptReachedDevice = true
+     fingerprintAttemptPromptedAtMs = Date.now()
+     fingerprintReachTimer.stop()
++    if (fingerprintState === "idle") fingerprintState = "ready"
++  }
++
++  function setFingerPresent(present) {
++    if (!lockRequested || !fingerprintConfigured || fingerprintUnavailable) return
++    if (present) {
++      fingerprintHintTimer.stop()
++      fingerprintState = "scanning"
++      runWake()
++    } else if (fingerprintState === "scanning") {
++      fingerprintState = "ready"
++    }
++  }
++
++  function showFingerprintFeedback(nextState, hintKey) {
++    if (!lockRequested || !fingerprintConfigured) return
++    fingerprintState = nextState
++    fingerprintHintKey = hintKey || ""
++    if (nextState === "retry" || nextState === "failed") {
++      fingerprintFeedbackSeq += 1
++      fingerprintHintTimer.restart()
++    }
++  }
++
++  function handleFingerprintVerifySignal(result) {
++    if (!lockRequested || !fingerprintConfigured) return
++    if (result === "verify-finger-not-centered") {
++      showFingerprintFeedback("retry", "fingerprint.center")
++    } else if (result === "verify-retry-scan" || result === "verify-swipe-too-short" || result === "verify-too-fast" || result === "verify-remove-and-retry") {
++      showFingerprintFeedback("retry", "fingerprint.retry")
++    } else if (result === "verify-no-match") {
++      showFingerprintFeedback("failed", "fingerprint.notRecognized")
++    } else if (result === "verify-match") {
++      fingerprintHintTimer.stop()
++      fingerprintState = "matched"
++      fingerprintHintKey = ""
++    }
+   }
+ 
+   // abort() gives no completion signal; settle the attempt here.
+@@ -483,8 +529,13 @@
+       // A match after a run of misses is the recovery too; the unlock resets
+       // the streak without settling, so log it here or it leaves no trace.
+       if (fingerprintUnreachedStreak > 0) logEvent("fingerprint-recovered: streak=" + fingerprintUnreachedStreak)
++      fingerprintState = "matched"
++      fingerprintHintKey = ""
+       finishUnlock()
+     } else {
++      if (result === PamResult.Failed && lockRequested && fingerprintAttemptReachedDevice && fingerprintState !== "failed") {
++        showFingerprintFeedback("failed", "fingerprint.notRecognized")
++      }
+       settleFingerprintAttempt(result === PamResult.Error)
+     }
+   }
+@@ -542,6 +593,9 @@
+         wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
+         fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
+         fingerprintUnavailable: root.fingerprintUnavailable
++        fingerprintState: root.fingerprintState
++        fingerprintHintKey: root.fingerprintHintKey
++        fingerprintFeedbackSeq: root.fingerprintFeedbackSeq
+         authenticatingPassword: root.authenticatingPassword
+         failureMessage: root.failureMessage
+         failedAttempts: root.failedAttempts
+@@ -579,8 +633,11 @@
+       backgroundVersion: wallpaperRequest.version
+       backgroundVersionPrefix: wallpaperRequest.versionPrefix
+       wallpaperDecodeSize: Qt.size(wallpaperRequest.width, wallpaperRequest.height)
+-      fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
+-      fingerprintUnavailable: root.fingerprintUnavailable
++      fingerprintConfigured: root.previewFingerprintState.length > 0 || root.fingerprintConfigured || root.fingerprintUnavailable
++      fingerprintUnavailable: root.previewFingerprintState === "unavailable" || (root.previewFingerprintState.length === 0 && root.fingerprintUnavailable)
++      fingerprintState: root.previewFingerprintState.length > 0 ? root.previewFingerprintState : root.fingerprintState
++      fingerprintHintKey: root.previewFingerprintState.length > 0 ? root.previewFingerprintHintKey : root.fingerprintHintKey
++      fingerprintFeedbackSeq: root.fingerprintFeedbackSeq
+       authenticatingPassword: false
+       failureMessage: ""
+       failedAttempts: 0
+@@ -632,6 +689,12 @@
+ 
+     onPamMessage: {
+       if (!messageIsError) root.noteFingerprintReachedDevice()
++      var lower = String(message || "").toLowerCase()
++      if (lower.indexOf("center") !== -1) {
++        root.showFingerprintFeedback("retry", "fingerprint.center")
++      } else if (lower.indexOf("try again") !== -1 || lower.indexOf("too short") !== -1 || lower.indexOf("too fast") !== -1) {
++        root.showFingerprintFeedback("retry", "fingerprint.retry")
++      }
+     }
+ 
+     onCompleted: function(result) {
+@@ -771,6 +834,44 @@
+     onTriggered: root.timeoutFingerprintReach()
+   }
+ 
++  Timer {
++    id: fingerprintHintTimer
++    interval: 1600
++    repeat: false
++    onTriggered: {
++      root.fingerprintHintKey = ""
++      if (root.fingerprintState === "retry" || root.fingerprintState === "failed") {
++        root.fingerprintState = "ready"
++      }
++    }
++  }
++
++  // Live D-Bus signal monitor for /net/reactivated/Fprint/Device/0, active ONLY
++  // while the screen is locked and fingerprint auth is awake (zero overhead unlocked).
++  Process {
++    id: fingerprintSignalProc
++    property bool expectFingerPresentVal: false
++    running: root.lockRequested && root.fingerprintConfigured && !root.fingerprintPaused && !root.fingerprintUnavailable
++    command: ["dbus-monitor", "--system", "type='signal',path='/net/reactivated/Fprint/Device/0'"]
++    stdout: SplitParser {
++      onRead: function(line) {
++        var s = String(line || "")
++        if (s.indexOf('"finger-present"') !== -1) {
++          fingerprintSignalProc.expectFingerPresentVal = true
++          return
++        }
++        if (fingerprintSignalProc.expectFingerPresentVal) {
++          fingerprintSignalProc.expectFingerPresentVal = false
++          if (s.indexOf("boolean true") !== -1) root.setFingerPresent(true)
++          else if (s.indexOf("boolean false") !== -1) root.setFingerPresent(false)
++          return
++        }
++        var m = s.match(/string "(verify-[a-z-]+)"/)
++        if (m && m[1]) root.handleFingerprintVerifySignal(m[1])
++      }
++    }
++  }
++
+   Process {
+     id: readlinkProc
+     command: ["bash", "-c", "path=$(readlink -f -- \"$1\") && printf '%s\\n%s\\n' \"$path\" \"$(stat -Lc '%y:%s:%i' -- \"$path\" 2>/dev/null)\"", "_", root.currentBackgroundLink]
+@@ -1005,6 +1106,7 @@
+         passwordPam: root.passwordPamConfigured,
+         fingerprint: root.fingerprintConfigured,
+         fingerprintUnavailable: root.fingerprintUnavailable,
++        fingerprintState: root.fingerprintState,
+         authenticating: root.authenticating,
+         lastEvent: root.lastEvent,
+         lastEventAt: root.lastEventAt
+@@ -1014,12 +1116,25 @@
+     function preview(): string {
+       root.refreshBackground()
+       root.refreshFingerprintStatus()
++      root.previewFingerprintState = ""
++      root.previewFingerprintHintKey = ""
++      root.previewVisible = true
++      return "ok"
++    }
++
++    function previewFingerprint(state: string, hintKey: string): string {
++      root.refreshBackground()
++      root.previewFingerprintState = String(state || "ready")
++      root.previewFingerprintHintKey = String(hintKey || "")
++      if (state === "retry" || state === "failed") root.fingerprintFeedbackSeq += 1
+       root.previewVisible = true
+       return "ok"
+     }
+ 
+     function hidePreview(): string {
+       root.previewVisible = false
++      root.previewFingerprintState = ""
++      root.previewFingerprintHintKey = ""
+       return "ok"
+     }
+   }
