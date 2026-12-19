@@ -1,0 +1,27 @@
+[Unit]
+Description=ELAN SPI Fingerprint Authentication Daemon (net.reactivated.Fprint)
+Documentation=https://github.com/NWGKGIT/elan-spi-fprintd
+After=dbus.service systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+Conflicts=fprintd.service
+
+[Service]
+Type=dbus
+BusName=net.reactivated.Fprint
+ExecStart=/usr/local/bin/elan-spi-fprintd daemon
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+StateDirectory=elan-spi-fprintd
+StateDirectoryMode=0700
+
+# Hardening: only needs access to /dev/spidev*, /dev/hidraw*, sysfs, and state dir.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/elan-spi-fprintd
+
+[Install]
+WantedBy=multi-user.target
+Alias=dbus-net.reactivated.Fprint.service

@@ -1,0 +1,25 @@
+# Binaries & build outputs
+/bin/
+/dist/
+/elan-spi-fprintd
+*.exe
+*.out
+*.test
+
+# Coverage & profiles
+coverage.out
+*.prof
+
+# Local captures / biometric data (NEVER commit fingerprints!)
+*.pgm
+*.png
+*.raw
+captures/
+templates/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

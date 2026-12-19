@@ -1,0 +1,8 @@
+#!/bin/sh
+# Reset and restart elan-spi-fprintd cleanly after suspend/hibernate resume
+# so the ELAN SPI sensor recalibrates fresh.
+case "$1" in
+  post)
+    systemctl try-restart elan-spi-fprintd.service || true
+    ;;
+esac
