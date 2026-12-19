@@ -40,6 +40,8 @@ func main() {
 		err = cmdCapture(args)
 	case "benchmark":
 		err = cmdBenchmark(args)
+	case "selftest":
+		err = cmdSelfTest(args)
 	case "enroll":
 		err = cmdEnroll(args)
 	case "verify":
@@ -73,6 +75,8 @@ Usage:
   elan-spi-fprintd capture -o <file.pgm>            Capture one stitched fingerprint swipe to PGM
   elan-spi-fprintd benchmark --genuine <dir> --impostor <dir>
                                                     Evaluate genuine vs impostor SIGFM scores offline
+  elan-spi-fprintd selftest [--genuine 4] [--impostor 2] [--threshold 100]
+                                                    Live hardware calibration + genuine/impostor check
   elan-spi-fprintd enroll [--user U] [--finger F] [--stages 7] [--store-dir D]
   elan-spi-fprintd verify [--user U] [--finger any] [--threshold 100] [--store-dir D]
   elan-spi-fprintd list   [--user U] [--store-dir D]
@@ -100,6 +104,7 @@ func openHardwareDriver() (*elanspi.Driver, *hw.DeviceInfo, error) {
 func cmdProbe(args []string) error {
 	fs := flag.NewFlagSet("probe", flag.ExitOnError)
 	doReset := fs.Bool("reset", true, "issue HID 0x0E + SW 0x31 reset before reading sensor ID")
+	doCalib := fs.Bool("calibrate", false, "also run HV/legacy calibration and background capture (keep finger off sensor)")
 	_ = fs.Parse(args)
 
 	info, err := hw.Discover()
@@ -142,6 +147,13 @@ func cmdProbe(args []string) error {
 		fmt.Printf("Sensor IC       : UNKNOWN (%dx%d, ic_version=%d)\n",
 			res.Sensor.Width, res.Sensor.Height, res.Sensor.ICVersion)
 	}
+	if *doCalib {
+		if err := drv.Init(ctx); err != nil {
+			return fmt.Errorf("calibration test failed: %w", err)
+		}
+		cal := drv.Calibration()
+		fmt.Printf("Calibration     : OK (gdac=0x%04x, bg_mean=%d)\n", cal.GDAC, cal.BGMean)
+	}
 	return nil
 }
 
@@ -164,8 +176,9 @@ func cmdCapture(args []string) error {
 	if err := drv.Init(ctx); err != nil {
 		return err
 	}
-	fmt.Printf("Ready (%s %dx%d). Swipe slowly across the sensor.\n",
-		drv.Sensor().Name, drv.Sensor().Width, drv.Sensor().Height)
+	fmt.Printf("Ready (%s %dx%d, gdac=0x%04x, bg_mean=%d). Swipe slowly across the sensor.\n",
+		drv.Sensor().Name, drv.Sensor().Width, drv.Sensor().Height,
+		drv.Calibration().GDAC, drv.Calibration().BGMean)
 
 	for i := 1; i <= *count; i++ {
 		if *count > 1 {
@@ -267,6 +280,105 @@ func cmdBenchmark(args []string) error {
 	fmt.Printf("Impostor pairs (%d): min=%d median=%d max=%d | false-accept=%d/%d (%.1f%%)\n",
 		len(impScores), impScores[0], impScores[len(impScores)/2], impScores[len(impScores)-1],
 		impAccepted, len(impScores), 100*float64(impAccepted)/float64(len(impScores)))
+	return nil
+}
+
+func cmdSelfTest(args []string) error {
+	fs := flag.NewFlagSet("selftest", flag.ExitOnError)
+	nGen := fs.Int("genuine", 4, "number of swipes with your primary finger")
+	nImp := fs.Int("impostor", 2, "number of swipes with a different (impostor) finger")
+	threshold := fs.Int("threshold", sigfm.DefaultThreshold, "SIGFM match threshold")
+	_ = fs.Parse(args)
+
+	drv, info, err := openHardwareDriver()
+	if err != nil {
+		return err
+	}
+	defer drv.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Printf("Initializing %s on %s (keep finger OFF sensor)...\n", info.ACPIID, info.SPIDevPath)
+	if err := drv.Init(ctx); err != nil {
+		return err
+	}
+	cal := drv.Calibration()
+	fmt.Printf("Calibrated %s (%dx%d): gdac=0x%04x, bg_mean=%d\n\n",
+		cal.SensorName, drv.Sensor().Width, drv.Sensor().Height, cal.GDAC, cal.BGMean)
+
+	captureN := func(label string, n int) ([]*sigfm.Template, error) {
+		out := make([]*sigfm.Template, 0, n)
+		for len(out) < n {
+			fmt.Printf("[%s %d/%d] Swipe slowly across the sensor...\n", label, len(out)+1, n)
+			img, err := drv.CaptureSwipe(ctx, func(ev elanspi.CaptureEvent) {
+				if ev == elanspi.EventFingerPresent {
+					fmt.Println("  -> finger detected...")
+				}
+			})
+			if errors.Is(err, elanspi.ErrSwipeTooShort) {
+				fmt.Println("  -> swipe too short, swipe slower...")
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			tpl := sigfm.Extract(img.Data, img.Width, img.Height)
+			fmt.Printf("  -> captured %dx%d, keypoints=%d\n", img.Width, img.Height, len(tpl.Keypoints))
+			out = append(out, tpl)
+		}
+		return out, nil
+	}
+
+	fmt.Printf("Phase 1: Swipe your PRIMARY finger %d times.\n", *nGen)
+	gen, err := captureN("GENUINE", *nGen)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nPhase 2: Now swipe a DIFFERENT finger %d times (impostor check).\n", *nImp)
+	imp, err := captureN("IMPOSTOR", *nImp)
+	if err != nil {
+		return err
+	}
+
+	var genScores, impScores []int
+	for i := 0; i < len(gen); i++ {
+		for j := i + 1; j < len(gen); j++ {
+			s := sigfm.MatchScore(gen[i], gen[j])
+			genScores = append(genScores, s)
+			fmt.Printf("GENUINE  #%d vs #%d : %d\n", i+1, j+1, s)
+		}
+	}
+	for i := 0; i < len(imp); i++ {
+		for j := 0; j < len(gen); j++ {
+			s := sigfm.MatchScore(imp[i], gen[j])
+			impScores = append(impScores, s)
+			fmt.Printf("IMPOSTOR #%d vs GEN#%d : %d\n", i+1, j+1, s)
+		}
+	}
+
+	sort.Ints(genScores)
+	sort.Ints(impScores)
+	genOK, impBad := 0, 0
+	for _, s := range genScores {
+		if s >= *threshold {
+			genOK++
+		}
+	}
+	for _, s := range impScores {
+		if s >= *threshold {
+			impBad++
+		}
+	}
+	fmt.Printf("\n=== Live Self-Test Summary (threshold=%d) ===\n", *threshold)
+	if len(genScores) > 0 {
+		fmt.Printf("Genuine  pairs (%d): min=%d median=%d max=%d | pass=%d/%d\n",
+			len(genScores), genScores[0], genScores[len(genScores)/2], genScores[len(genScores)-1], genOK, len(genScores))
+	}
+	if len(impScores) > 0 {
+		fmt.Printf("Impostor pairs (%d): min=%d median=%d max=%d | false-accept=%d/%d\n",
+			len(impScores), impScores[0], impScores[len(impScores)/2], impScores[len(impScores)-1], impBad, len(impScores))
+	}
 	return nil
 }
 

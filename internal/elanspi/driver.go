@@ -55,6 +55,13 @@ type ProbeResult struct {
 	Recognized    bool
 }
 
+// CalibInfo records diagnostics from the most recent sensor calibration.
+type CalibInfo struct {
+	GDAC       uint16
+	BGMean     int
+	SensorName string
+}
+
 // Driver controls an ELAN SPI fingerprint sensor over SPI + companion HID reset.
 type Driver struct {
 	spi transport.SPITransport
@@ -65,6 +72,7 @@ type Driver struct {
 	frameWidth  int
 	frameHeight int
 	bgImage     []uint16
+	calibInfo   CalibInfo
 	initialized bool
 
 	// Timings can be shortened in tests.
@@ -91,6 +99,9 @@ func NewDriver(spi transport.SPITransport, hid transport.HIDResetter, rot hw.Rot
 
 // Sensor returns the identified sensor metadata after Probe or Init.
 func (d *Driver) Sensor() SensorEntry { return d.sensor }
+
+// Calibration returns diagnostics from the most recent Init calibration.
+func (d *Driver) Calibration() CalibInfo { return d.calibInfo }
 
 // Close releases underlying SPI and HID resources.
 func (d *Driver) Close() error {
@@ -268,6 +279,8 @@ func (d *Driver) Init(ctx context.Context) error {
 		return fmt.Errorf("capturing background image: %w", err)
 	}
 	d.bgImage = bg
+	d.calibInfo.BGMean = meanU16(bg)
+	d.calibInfo.SensorName = d.sensor.Name
 	d.initialized = true
 	return nil
 }
@@ -396,6 +409,7 @@ func (d *Driver) calibrateHV(ctx context.Context) error {
 			diff = -diff
 		}
 		if diff < 100 {
+			d.calibInfo.GDAC = gdac
 			return nil
 		}
 		if diff < bestMeanDiff {
@@ -404,6 +418,7 @@ func (d *Driver) calibrateHV(ctx context.Context) error {
 		}
 		step /= 2
 		if step == 0 {
+			d.calibInfo.GDAC = bestGDAC
 			if err := d.writeReg(0x06, uint8((bestGDAC>>2)&0xff)); err != nil {
 				return err
 			}
