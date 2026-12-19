@@ -119,4 +119,13 @@ func TestSIGFMGenuineVsImpostor(t *testing.T) {
 	if got := MatchScore(tplA2, rt); got != genuine {
 		t.Fatalf("score after binary round-trip = %d, want %d", got, genuine)
 	}
+
+	// Verify 180-degree rotation still matches cleanly via rigid consensus.
+	fingerA180 := makeSyntheticFingerprint(42, 0, 0, 180.0, 3.0)
+	tplA180 := Extract(fingerA180, 120, 220)
+	st180 := MatchScoreDetailed(tplA180, tplA1)
+	t.Logf("180-deg rotation: inliers=%d sigfm=%d score=%d", st180.RigidInliers, st180.SIGFMScore, st180.Score)
+	if st180.Score < DefaultThreshold || st180.RigidInliers < minRigidInliers {
+		t.Fatalf("180-deg rotation failed to match: %+v", st180)
+	}
 }

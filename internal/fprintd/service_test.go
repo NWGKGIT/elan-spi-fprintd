@@ -29,7 +29,7 @@ func (m *mockSensor) Init(ctx context.Context) error {
 	return nil
 }
 
-func (m *mockSensor) CaptureSwipe(ctx context.Context, onEvent func(elanspi.CaptureEvent)) (*elanspi.Image, error) {
+func (m *mockSensor) Capture(ctx context.Context, onEvent func(elanspi.CaptureEvent)) (*elanspi.Image, error) {
 	m.mu.Lock()
 	i := m.idx
 	m.idx++
@@ -146,14 +146,14 @@ func TestDeviceEnrollAndVerifyLifecycle(t *testing.T) {
 		t.Fatalf("expected %s, got %v", errNoEnrolledPrints, derr)
 	}
 
-	// Enroll 2 stages with 1 short-swipe retry in between.
+	// Enroll 2 stages with 1 off-center retry in between.
 	currentSensor = &mockSensor{
 		swipes: []*elanspi.Image{
 			synthSwipe(7, 0, 0),
 			nil,
 			synthSwipe(7, 2, 3),
 		},
-		errs: []error{nil, elanspi.ErrSwipeTooShort, nil},
+		errs: []error{nil, elanspi.ErrFingerNotCentered, nil},
 	}
 
 	if derr := svc.dev.Claim(sender, "nahomw"); derr != nil {
@@ -195,7 +195,7 @@ func TestDeviceEnrollAndVerifyLifecycle(t *testing.T) {
 	}
 
 	waitSignal("EnrollStatus", "enroll-stage-passed", false)
-	waitSignal("EnrollStatus", "enroll-swipe-too-short", false)
+	waitSignal("EnrollStatus", "enroll-finger-not-centered", false)
 	waitSignal("EnrollStatus", "enroll-completed", true)
 
 	if derr := svc.dev.Release(sender); derr != nil {
@@ -211,10 +211,10 @@ func TestDeviceEnrollAndVerifyLifecycle(t *testing.T) {
 		t.Fatalf("ListEnrolledFingers = %v, err=%v", fingers, derr)
 	}
 
-	// Verify genuine match (with a short swipe retry first).
+	// Verify genuine match (with an off-center retry first).
 	currentSensor = &mockSensor{
 		swipes: []*elanspi.Image{nil, synthSwipe(7, 3, 5)},
-		errs:   []error{elanspi.ErrSwipeTooShort, nil},
+		errs:   []error{elanspi.ErrFingerNotCentered, nil},
 	}
 	if derr := svc.dev.Claim(sender, "nahomw"); derr != nil {
 		t.Fatalf("Claim verify: %v", derr)
@@ -223,7 +223,7 @@ func TestDeviceEnrollAndVerifyLifecycle(t *testing.T) {
 		t.Fatalf("VerifyStart: %v", derr)
 	}
 	waitSignal("VerifyFingerSelected", "right-index-finger", false)
-	waitSignal("VerifyStatus", "verify-swipe-too-short", false)
+	waitSignal("VerifyStatus", "verify-finger-not-centered", false)
 	waitSignal("VerifyStatus", "verify-match", true)
 	if derr := svc.dev.Release(sender); derr != nil {
 		t.Fatalf("Release verify: %v", derr)

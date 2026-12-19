@@ -42,6 +42,10 @@ func main() {
 		err = cmdBenchmark(args)
 	case "selftest":
 		err = cmdSelfTest(args)
+	case "diagnose":
+		err = cmdDiagnose(args)
+	case "test-press":
+		err = cmdTestPress(args)
 	case "enroll":
 		err = cmdEnroll(args)
 	case "verify":
@@ -77,6 +81,8 @@ Usage:
                                                     Evaluate genuine vs impostor SIGFM scores offline
   elan-spi-fprintd selftest [--genuine 4] [--impostor 2] [--threshold 100]
                                                     Live hardware calibration + genuine/impostor check
+  elan-spi-fprintd diagnose                         Test all 4 sensor rotations and SIGFM stages live
+  elan-spi-fprintd test-press [--save-dir /tmp/dir] Test direct 80x80 tap/press capture & SIGFM matching
   elan-spi-fprintd enroll [--user U] [--finger F] [--stages 7] [--store-dir D]
   elan-spi-fprintd verify [--user U] [--finger any] [--threshold 100] [--store-dir D]
   elan-spi-fprintd list   [--user U] [--store-dir D]
@@ -176,23 +182,27 @@ func cmdCapture(args []string) error {
 	if err := drv.Init(ctx); err != nil {
 		return err
 	}
-	fmt.Printf("Ready (%s %dx%d, gdac=0x%04x, bg_mean=%d). Swipe slowly across the sensor.\n",
+	fmt.Printf("Ready (%s %dx%d, gdac=0x%04x, bg_mean=%d). Press your finger flat on the sensor.\n",
 		drv.Sensor().Name, drv.Sensor().Width, drv.Sensor().Height,
 		drv.Calibration().GDAC, drv.Calibration().BGMean)
 
 	for i := 1; i <= *count; i++ {
 		if *count > 1 {
-			fmt.Printf("[%d/%d] Waiting for swipe...\n", i, *count)
+			fmt.Printf("[%d/%d] Waiting for touch...\n", i, *count)
 		}
 		var img *elanspi.Image
 		for {
-			img, err = drv.CaptureSwipe(ctx, func(ev elanspi.CaptureEvent) {
+			img, err = drv.Capture(ctx, func(ev elanspi.CaptureEvent) {
 				if ev == elanspi.EventFingerPresent {
-					fmt.Println("  -> finger detected, capturing...")
+					fmt.Println("  -> touch detected, capturing...")
 				}
 			})
+			if errors.Is(err, elanspi.ErrFingerNotCentered) {
+				fmt.Println("  -> finger not centered, press flat across the middle of the sensor...")
+				continue
+			}
 			if errors.Is(err, elanspi.ErrSwipeTooShort) {
-				fmt.Println("  -> swipe too short, try swiping slower...")
+				fmt.Println("  -> lifted too quickly, hold slightly longer...")
 				continue
 			}
 			if err != nil {
@@ -285,9 +295,10 @@ func cmdBenchmark(args []string) error {
 
 func cmdSelfTest(args []string) error {
 	fs := flag.NewFlagSet("selftest", flag.ExitOnError)
-	nGen := fs.Int("genuine", 4, "number of swipes with your primary finger")
-	nImp := fs.Int("impostor", 2, "number of swipes with a different (impostor) finger")
-	threshold := fs.Int("threshold", sigfm.DefaultThreshold, "SIGFM match threshold")
+	nEnroll := fs.Int("enroll", 15, "number of enrollment taps with your primary finger")
+	nVerify := fs.Int("verify", 5, "number of fresh genuine unlock taps to verify")
+	nImp := fs.Int("impostor", 5, "number of taps with a different (impostor) finger")
+	threshold := fs.Int("threshold", sigfm.DefaultThreshold, "match threshold")
 	_ = fs.Parse(args)
 
 	drv, info, err := openHardwareDriver()
@@ -307,11 +318,130 @@ func cmdSelfTest(args []string) error {
 	fmt.Printf("Calibrated %s (%dx%d): gdac=0x%04x, bg_mean=%d\n\n",
 		cal.SensorName, drv.Sensor().Width, drv.Sensor().Height, cal.GDAC, cal.BGMean)
 
-	captureN := func(label string, n int) ([]*sigfm.Template, error) {
-		out := make([]*sigfm.Template, 0, n)
+	captureTap := func(label string, idx, total int) (*sigfm.Template, error) {
+		for {
+			fmt.Printf("[%s %d/%d] Touch and rest finger flat on sensor, then lift...\n", label, idx, total)
+			img, err := drv.Capture(ctx, func(ev elanspi.CaptureEvent) {
+				if ev == elanspi.EventFingerPresent {
+					fmt.Println("  -> touch detected...")
+				}
+			})
+			if errors.Is(err, elanspi.ErrFingerNotCentered) {
+				fmt.Println("  -> partial touch, cover the whole sensor pad and try again...")
+				continue
+			}
+			if errors.Is(err, elanspi.ErrSwipeTooShort) {
+				fmt.Println("  -> lifted too fast, rest finger ~0.3s and try again...")
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			tpl := sigfm.Extract(img.Data, img.Width, img.Height)
+			if len(tpl.Keypoints) < fprintd.MinKeypoints {
+				fmt.Printf("  -> low quality (%d keypoints), press flat and try again...\n", len(tpl.Keypoints))
+				continue
+			}
+			fmt.Printf("  -> captured %dx%d, keypoints=%d\n", img.Width, img.Height, len(tpl.Keypoints))
+			return tpl, nil
+		}
+	}
+
+	fmt.Printf("Phase 1: Enroll %d taps of your PRIMARY finger (move/angle slightly each tap like Windows Hello).\n", *nEnroll)
+	enrolled := make([]*sigfm.Template, 0, *nEnroll)
+	for len(enrolled) < *nEnroll {
+		tpl, err := captureTap("ENROLL", len(enrolled)+1, *nEnroll)
+		if err != nil {
+			return err
+		}
+		enrolled = append(enrolled, tpl)
+	}
+
+	bestAgainst := func(probe *sigfm.Template) sigfm.MatchStats {
+		var best sigfm.MatchStats
+		for _, e := range enrolled {
+			st := sigfm.MatchStatsSymmetric(probe, e)
+			if st.Score > best.Score || (st.Score == best.Score && st.RigidInliers > best.RigidInliers) {
+				best = st
+			}
+		}
+		return best
+	}
+
+	fmt.Printf("\nPhase 2: Verify %d natural unlock taps with your SAME primary finger.\n", *nVerify)
+	genScores := make([]int, 0, *nVerify)
+	genPass := 0
+	for i := 1; i <= *nVerify; i++ {
+		tpl, err := captureTap("GENUINE", i, *nVerify)
+		if err != nil {
+			return err
+		}
+		st := bestAgainst(tpl)
+		genScores = append(genScores, st.Score)
+		verdict := "NO-MATCH"
+		if st.Score >= *threshold {
+			verdict = "MATCH"
+			genPass++
+		}
+		fmt.Printf("  => GENUINE #%d score=%d (inliers=%d sigfm=%d ratio=%d) -> %s\n",
+			i, st.Score, st.RigidInliers, st.SIGFMScore, st.RatioPassed, verdict)
+	}
+
+	fmt.Printf("\nPhase 3: Verify %d taps with a DIFFERENT finger (impostor check).\n", *nImp)
+	impScores := make([]int, 0, *nImp)
+	impFalseAccept := 0
+	for i := 1; i <= *nImp; i++ {
+		tpl, err := captureTap("IMPOSTOR", i, *nImp)
+		if err != nil {
+			return err
+		}
+		st := bestAgainst(tpl)
+		impScores = append(impScores, st.Score)
+		verdict := "REJECTED"
+		if st.Score >= *threshold {
+			verdict = "FALSE-ACCEPT!"
+			impFalseAccept++
+		}
+		fmt.Printf("  => IMPOSTOR #%d score=%d (inliers=%d sigfm=%d ratio=%d) -> %s\n",
+			i, st.Score, st.RigidInliers, st.SIGFMScore, st.RatioPassed, verdict)
+	}
+
+	sort.Ints(genScores)
+	sort.Ints(impScores)
+	fmt.Printf("\n=== End-to-End Press Self-Test Summary (threshold=%d) ===\n", *threshold)
+	if len(genScores) > 0 {
+		fmt.Printf("Genuine  taps (%d): min=%d median=%d max=%d | accepted=%d/%d\n",
+			len(genScores), genScores[0], genScores[len(genScores)/2], genScores[len(genScores)-1], genPass, len(genScores))
+	}
+	if len(impScores) > 0 {
+		fmt.Printf("Impostor taps (%d): min=%d median=%d max=%d | false-accept=%d/%d\n",
+			len(impScores), impScores[0], impScores[len(impScores)/2], impScores[len(impScores)-1], impFalseAccept, len(impScores))
+	}
+	return nil
+}
+
+func cmdDiagnose(args []string) error {
+	drv, info, err := openHardwareDriver()
+	if err != nil {
+		return err
+	}
+	defer drv.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Printf("Initializing %s on %s (keep finger OFF sensor)...\n", info.ACPIID, info.SPIDevPath)
+	if err := drv.Init(ctx); err != nil {
+		return err
+	}
+	cal := drv.Calibration()
+	fmt.Printf("Calibrated %s: gdac=0x%04x, bg_mean=%d\n\n", cal.SensorName, cal.GDAC, cal.BGMean)
+
+	captureRawN := func(label string, n int) ([]*elanspi.RawSwipe, error) {
+		out := make([]*elanspi.RawSwipe, 0, n)
 		for len(out) < n {
-			fmt.Printf("[%s %d/%d] Swipe slowly across the sensor...\n", label, len(out)+1, n)
-			img, err := drv.CaptureSwipe(ctx, func(ev elanspi.CaptureEvent) {
+			fmt.Printf("[%s %d/%d] Swipe slowly downward across the sensor...\n", label, len(out)+1, n)
+			rs, err := drv.CaptureRawSwipe(ctx, func(ev elanspi.CaptureEvent) {
 				if ev == elanspi.EventFingerPresent {
 					fmt.Println("  -> finger detected...")
 				}
@@ -323,62 +453,167 @@ func cmdSelfTest(args []string) error {
 			if err != nil {
 				return nil, err
 			}
-			tpl := sigfm.Extract(img.Data, img.Width, img.Height)
-			fmt.Printf("  -> captured %dx%d, keypoints=%d\n", img.Width, img.Height, len(tpl.Keypoints))
-			out = append(out, tpl)
+			fmt.Printf("  -> captured %d raw frames\n", len(rs.Frames))
+			out = append(out, rs)
 		}
 		return out, nil
 	}
 
-	fmt.Printf("Phase 1: Swipe your PRIMARY finger %d times.\n", *nGen)
-	gen, err := captureN("GENUINE", *nGen)
+	fmt.Println("Phase 1: Swipe your PRIMARY finger 3 times (same direction, slow & steady).")
+	genRaw, err := captureRawN("GENUINE", 3)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("\nPhase 2: Now swipe a DIFFERENT finger %d times (impostor check).\n", *nImp)
-	imp, err := captureN("IMPOSTOR", *nImp)
+	fmt.Println("\nPhase 2: Swipe a DIFFERENT finger 1 time (impostor).")
+	impRaw, err := captureRawN("IMPOSTOR", 1)
 	if err != nil {
 		return err
 	}
 
-	var genScores, impScores []int
-	for i := 0; i < len(gen); i++ {
-		for j := i + 1; j < len(gen); j++ {
-			s := sigfm.MatchScore(gen[i], gen[j])
-			genScores = append(genScores, s)
-			fmt.Printf("GENUINE  #%d vs #%d : %d\n", i+1, j+1, s)
+	rotations := []hw.Rotation{hw.RotationNone, hw.Rotation90Left, hw.Rotation180, hw.Rotation90Right}
+	for _, rot := range rotations {
+		fmt.Printf("\n================ ROTATION: %s ================\n", rot)
+		genTpls := make([]*sigfm.Template, len(genRaw))
+		for i, rs := range genRaw {
+			rep, err := elanspi.StitchWithRotation(rs, rot)
+			if err != nil {
+				return err
+			}
+			tpl := sigfm.Extract(rep.Image.Data, rep.Image.Width, rep.Image.Height)
+			genTpls[i] = tpl
+			fmt.Printf("  GEN#%d: %dx%d errFwd=%d errRev=%d rev=%v kps=%d\n",
+				i+1, rep.Image.Width, rep.Image.Height, rep.ErrFwd, rep.ErrRev, rep.Reverse, len(tpl.Keypoints))
+		}
+		impRep, err := elanspi.StitchWithRotation(impRaw[0], rot)
+		if err != nil {
+			return err
+		}
+		impTpl := sigfm.Extract(impRep.Image.Data, impRep.Image.Width, impRep.Image.Height)
+		fmt.Printf("  IMP#1: %dx%d errFwd=%d errRev=%d rev=%v kps=%d\n",
+			impRep.Image.Width, impRep.Image.Height, impRep.ErrFwd, impRep.ErrRev, impRep.Reverse, len(impTpl.Keypoints))
+
+		for i := 0; i < len(genTpls); i++ {
+			for j := i + 1; j < len(genTpls); j++ {
+				ms := sigfm.MatchScoreDetailed(genTpls[i], genTpls[j])
+				fmt.Printf("  GEN#%d vs GEN#%d -> ratio=%d lenPairs=%d score=%d\n",
+					i+1, j+1, ms.RatioPassed, ms.LengthPairs, ms.Score)
+			}
+		}
+		for j := 0; j < len(genTpls); j++ {
+			ms := sigfm.MatchScoreDetailed(impTpl, genTpls[j])
+			fmt.Printf("  IMP#1 vs GEN#%d -> ratio=%d lenPairs=%d score=%d\n",
+				j+1, ms.RatioPassed, ms.LengthPairs, ms.Score)
 		}
 	}
-	for i := 0; i < len(imp); i++ {
-		for j := 0; j < len(gen); j++ {
-			s := sigfm.MatchScore(imp[i], gen[j])
-			impScores = append(impScores, s)
-			fmt.Printf("IMPOSTOR #%d vs GEN#%d : %d\n", i+1, j+1, s)
+	return nil
+}
+
+func cmdTestPress(args []string) error {
+	fs := flag.NewFlagSet("test-press", flag.ExitOnError)
+	nGen := fs.Int("genuine", 4, "number of presses with primary finger")
+	nImp := fs.Int("impostor", 2, "number of presses with a different finger")
+	avgFrames := fs.Int("avg", 3, "frames to average per press")
+	saveDir := fs.String("save-dir", "", "optional directory to save 80x80 PGM frames")
+	_ = fs.Parse(args)
+
+	if *saveDir != "" {
+		if err := os.MkdirAll(*saveDir, 0755); err != nil {
+			return err
 		}
 	}
 
-	sort.Ints(genScores)
-	sort.Ints(impScores)
-	genOK, impBad := 0, 0
-	for _, s := range genScores {
-		if s >= *threshold {
-			genOK++
+	drv, info, err := openHardwareDriver()
+	if err != nil {
+		return err
+	}
+	defer drv.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	fmt.Printf("Initializing %s on %s (keep finger OFF sensor)...\n", info.ACPIID, info.SPIDevPath)
+	if err := drv.Init(ctx); err != nil {
+		return err
+	}
+	cal := drv.Calibration()
+	fmt.Printf("Calibrated %s: gdac=0x%04x, bg_mean=%d\n\n", cal.SensorName, cal.GDAC, cal.BGMean)
+
+	capturePressN := func(label string, n int) ([]*elanspi.Image, error) {
+		out := make([]*elanspi.Image, 0, n)
+		for len(out) < n {
+			fmt.Printf("[%s %d/%d] PRESS and briefly rest your finger flat on the sensor (do NOT swipe), then lift...\n", label, len(out)+1, n)
+			img, err := drv.CapturePress(ctx, *avgFrames, func(ev elanspi.CaptureEvent) {
+				if ev == elanspi.EventFingerPresent {
+					fmt.Println("  -> touch detected, hold still for a moment...")
+				}
+			})
+			if errors.Is(err, elanspi.ErrSwipeTooShort) {
+				fmt.Println("  -> lifted too fast, rest finger slightly longer...")
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			fmt.Printf("  -> captured %dx%d | %s\n", img.Width, img.Height, elanspi.ActiveBounds(img))
+			if *saveDir != "" {
+				p := filepath.Join(*saveDir, fmt.Sprintf("%s_%d.pgm", label, len(out)+1))
+				_ = elanspi.WritePGM(p, img)
+				_ = os.Chmod(p, 0644)
+			}
+			out = append(out, img)
+		}
+		return out, nil
+	}
+
+	fmt.Printf("Phase 1: Tap/press your PRIMARY finger %d times.\n", *nGen)
+	genImgs, err := capturePressN("gen", *nGen)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nPhase 2: Tap/press a DIFFERENT finger %d times.\n", *nImp)
+	impImgs, err := capturePressN("imp", *nImp)
+	if err != nil {
+		return err
+	}
+
+	evalScale := func(tag string, upscale bool) {
+		fmt.Printf("\n=== Press SIGFM Results (%s) ===\n", tag)
+		genTpls := make([]*sigfm.Template, len(genImgs))
+		for i, im := range genImgs {
+			if upscale {
+				im = elanspi.Upscale2x(im)
+			}
+			genTpls[i] = sigfm.Extract(im.Data, im.Width, im.Height)
+			fmt.Printf("  GEN#%d: %dx%d kps=%d\n", i+1, im.Width, im.Height, len(genTpls[i].Keypoints))
+		}
+		impTpls := make([]*sigfm.Template, len(impImgs))
+		for i, im := range impImgs {
+			if upscale {
+				im = elanspi.Upscale2x(im)
+			}
+			impTpls[i] = sigfm.Extract(im.Data, im.Width, im.Height)
+			fmt.Printf("  IMP#%d: %dx%d kps=%d\n", i+1, im.Width, im.Height, len(impTpls[i].Keypoints))
+		}
+
+		for i := 0; i < len(genTpls); i++ {
+			for j := i + 1; j < len(genTpls); j++ {
+				s1 := sigfm.MatchScoreDetailed(genTpls[i], genTpls[j])
+				s2 := sigfm.MatchScoreDetailed(genTpls[j], genTpls[i])
+				fmt.Printf("  GEN#%d <-> GEN#%d : fwd(r=%d,lp=%d,score=%d) rev(r=%d,lp=%d,score=%d)\n",
+					i+1, j+1, s1.RatioPassed, s1.LengthPairs, s1.Score, s2.RatioPassed, s2.LengthPairs, s2.Score)
+			}
+		}
+		for i := 0; i < len(impTpls); i++ {
+			for j := 0; j < len(genTpls); j++ {
+				s1 := sigfm.MatchScoreDetailed(impTpls[i], genTpls[j])
+				fmt.Printf("  IMP#%d -> GEN#%d  : r=%d lp=%d score=%d\n",
+					i+1, j+1, s1.RatioPassed, s1.LengthPairs, s1.Score)
+			}
 		}
 	}
-	for _, s := range impScores {
-		if s >= *threshold {
-			impBad++
-		}
-	}
-	fmt.Printf("\n=== Live Self-Test Summary (threshold=%d) ===\n", *threshold)
-	if len(genScores) > 0 {
-		fmt.Printf("Genuine  pairs (%d): min=%d median=%d max=%d | pass=%d/%d\n",
-			len(genScores), genScores[0], genScores[len(genScores)/2], genScores[len(genScores)-1], genOK, len(genScores))
-	}
-	if len(impScores) > 0 {
-		fmt.Printf("Impostor pairs (%d): min=%d median=%d max=%d | false-accept=%d/%d\n",
-			len(impScores), impScores[0], impScores[len(impScores)/2], impScores[len(impScores)-1], impBad, len(impScores))
-	}
+
+	evalScale("native 80x80", false)
+	evalScale("upscaled 160x160", true)
 	return nil
 }
 
@@ -446,13 +681,17 @@ func cmdEnroll(args []string) error {
 		return err
 	}
 
-	fmt.Printf("Enrolling %s for user %s (%d swipes).\n", *finger, username, *stages)
+	fmt.Printf("Enrolling %s for user %s (%d touches).\n", *finger, username, *stages)
 	tpls := make([]*sigfm.Template, 0, *stages)
 	for len(tpls) < *stages {
-		fmt.Printf("[%d/%d] Swipe finger slowly across sensor...\n", len(tpls)+1, *stages)
-		img, err := drv.CaptureSwipe(ctx, nil)
+		fmt.Printf("[%d/%d] Touch and rest finger flat on sensor, then lift...\n", len(tpls)+1, *stages)
+		img, err := drv.Capture(ctx, nil)
+		if errors.Is(err, elanspi.ErrFingerNotCentered) {
+			fmt.Println("  -> partial touch, cover the sensor pad and try again")
+			continue
+		}
 		if errors.Is(err, elanspi.ErrSwipeTooShort) {
-			fmt.Println("  -> swipe too short, try again")
+			fmt.Println("  -> lifted too fast, try again")
 			continue
 		}
 		if err != nil {
@@ -460,7 +699,7 @@ func cmdEnroll(args []string) error {
 		}
 		tpl := sigfm.Extract(img.Data, img.Width, img.Height)
 		if len(tpl.Keypoints) < fprintd.MinKeypoints {
-			fmt.Printf("  -> low quality (%d keypoints), swipe again\n", len(tpl.Keypoints))
+			fmt.Printf("  -> low quality (%d keypoints), press flat and try again\n", len(tpl.Keypoints))
 			continue
 		}
 		tpls = append(tpls, tpl)
@@ -524,11 +763,15 @@ func cmdVerify(args []string) error {
 		return err
 	}
 
-	fmt.Println("Swipe finger across sensor to verify...")
+	fmt.Println("Touch sensor to verify...")
 	for {
-		img, err := drv.CaptureSwipe(ctx, nil)
+		img, err := drv.Capture(ctx, nil)
+		if errors.Is(err, elanspi.ErrFingerNotCentered) {
+			fmt.Println("  -> partial touch, cover the sensor pad and try again")
+			continue
+		}
 		if errors.Is(err, elanspi.ErrSwipeTooShort) {
-			fmt.Println("  -> swipe too short, try again")
+			fmt.Println("  -> lifted too fast, try again")
 			continue
 		}
 		if err != nil {
@@ -539,7 +782,7 @@ func cmdVerify(args []string) error {
 		bestFinger := ""
 		for f, tpls := range enrolled {
 			for _, tpl := range tpls {
-				s := sigfm.MatchScore(probe, tpl)
+				s := sigfm.MatchScoreSymmetric(probe, tpl)
 				if s > bestScore {
 					bestScore = s
 					bestFinger = f
@@ -639,6 +882,7 @@ func cmdDaemon(args []string) error {
 		Factory:   factory,
 		Threshold: *threshold,
 		Stages:    *stages,
+		ScanType:  "press",
 		DevName: fmt.Sprintf("ELAN SPI Fingerprint Sensor (%s %04x:%04x)",
 			info.ACPIID, info.HIDVID, info.HIDPID),
 	})
