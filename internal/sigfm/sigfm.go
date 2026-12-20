@@ -12,7 +12,7 @@ import (
 // and narrow swipe strips, preserving sub-pixel SIFT precision plus 2D rigid
 // transform consensus verification.
 const (
-	DefaultThreshold = 150
+	DefaultThreshold = 80
 
 	distanceRatio   = 0.78
 	lengthTol       = 0.08
@@ -23,7 +23,7 @@ const (
 	maxAngles       = 1500
 	rigidInlierTol  = 3.0 // max pixel residual under rigid 2D transform
 	rigidMinSpacing = 3.0 // min spatial separation between distinct inliers
-	minRigidInliers = 6   // hard security floor: >=6 spatially distinct rigid inliers (impostors <=4, genuine >=14)
+	minRigidInliers = 5   // hard security floor: >=5 spatially distinct rigid inliers (impostors <=4)
 )
 
 type pt2f struct {
@@ -205,7 +205,7 @@ func MatchScoreDetailed(probe, enrolled *Template) MatchStats {
 		st.Score = 0
 		return st
 	}
-	rigidScore := st.RigidInliers * st.RigidInliers * 5 // 6->180, 8->320, 10->500
+	rigidScore := st.RigidInliers * st.RigidInliers * 4 // 5->100, 6->144, 8->256, 10->400
 	if st.SIGFMScore > rigidScore {
 		st.Score = st.SIGFMScore
 	} else {
