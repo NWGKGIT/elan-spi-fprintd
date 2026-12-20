@@ -616,6 +616,12 @@ func (d *Device) VerifyStop(sender dbus.Sender) *dbus.Error {
 		d.mu.Unlock()
 		return dbus.NewError(errClaimDevice, []any{"Device is not claimed by caller"})
 	}
+	if d.action == "" {
+		// Upstream fprintd clients (fprintd-verify, pam_fprintd) always call
+		// VerifyStop after VerifyStatus(done=true). Treat as a clean no-op.
+		d.mu.Unlock()
+		return nil
+	}
 	if d.action != "verify" {
 		d.mu.Unlock()
 		return dbus.NewError(errNoAction, []any{"No verify in progress"})
@@ -689,6 +695,10 @@ func (d *Device) runEnroll(ctx context.Context, done chan struct{}, sensor Senso
 		d.emit("EnrollStatus", "enroll-unknown-error", true)
 		return
 	}
+	if c, ok := sensor.(interface{ Calibration() elanspi.CalibInfo }); ok {
+		cal := c.Calibration()
+		log.Printf("elan-spi-fprintd: enroll ready (%s gdac=0x%04x bg_mean=%d)", cal.SensorName, cal.GDAC, cal.BGMean)
+	}
 
 	templates := make([]*sigfm.Template, 0, d.svc.stages)
 	for len(templates) < d.svc.stages {
@@ -749,6 +759,11 @@ func (d *Device) EnrollStop(sender dbus.Sender) *dbus.Error {
 	if d.claimedBy != sender {
 		d.mu.Unlock()
 		return dbus.NewError(errClaimDevice, []any{"Device is not claimed by caller"})
+	}
+	if d.action == "" {
+		// fprintd-enroll always calls EnrollStop after enroll-completed.
+		d.mu.Unlock()
+		return nil
 	}
 	if d.action != "enroll" {
 		d.mu.Unlock()
