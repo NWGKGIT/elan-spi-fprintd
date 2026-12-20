@@ -198,6 +198,11 @@ func TestDeviceEnrollAndVerifyLifecycle(t *testing.T) {
 	waitSignal("EnrollStatus", "enroll-finger-not-centered", false)
 	waitSignal("EnrollStatus", "enroll-completed", true)
 
+	// fprintd-enroll calls EnrollStop after enroll-completed; must succeed.
+	time.Sleep(15 * time.Millisecond)
+	if derr := svc.dev.EnrollStop(sender); derr != nil {
+		t.Fatalf("EnrollStop after completion failed: %v", derr)
+	}
 	if derr := svc.dev.Release(sender); derr != nil {
 		t.Fatalf("Release: %v", derr)
 	}
@@ -225,6 +230,10 @@ func TestDeviceEnrollAndVerifyLifecycle(t *testing.T) {
 	waitSignal("VerifyFingerSelected", "right-index-finger", false)
 	waitSignal("VerifyStatus", "verify-finger-not-centered", false)
 	waitSignal("VerifyStatus", "verify-match", true)
+	time.Sleep(15 * time.Millisecond)
+	if derr := svc.dev.VerifyStop(sender); derr != nil {
+		t.Fatalf("VerifyStop after match failed: %v", derr)
+	}
 	if derr := svc.dev.Release(sender); derr != nil {
 		t.Fatalf("Release verify: %v", derr)
 	}
