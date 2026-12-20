@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/NWGKGIT/elan-spi-fprintd/internal/hw"
@@ -59,8 +60,22 @@ type ProbeResult struct {
 type CalibInfo struct {
 	GDAC       uint16
 	BGMean     int
+	BGStddev   int
 	SensorName string
+	FromCache  bool
 }
+
+// CalibBaseline stores a verified empty-pad calibration snapshot so subsequent
+// Init calls cannot be poisoned if a finger is already touching the sensor.
+type CalibBaseline struct {
+	SensorID uint8
+	GDAC     uint16
+	BGImage  []uint16
+	BGMean   int
+	BGStddev int
+}
+
+const maxCleanBGStddev = 450
 
 // Driver controls an ELAN SPI fingerprint sensor over SPI + companion HID reset.
 type Driver struct {
@@ -73,6 +88,7 @@ type Driver struct {
 	frameHeight int
 	bgImage     []uint16
 	calibInfo   CalibInfo
+	baseline    *CalibBaseline
 	initialized bool
 
 	// Timings can be shortened in tests.
@@ -102,6 +118,33 @@ func (d *Driver) Sensor() SensorEntry { return d.sensor }
 
 // Calibration returns diagnostics from the most recent Init calibration.
 func (d *Driver) Calibration() CalibInfo { return d.calibInfo }
+
+// SetBaseline provides a previously verified clean empty-pad calibration
+// snapshot to fall back to if a finger is touching the sensor during Init.
+func (d *Driver) SetBaseline(b *CalibBaseline) {
+	if b == nil {
+		d.baseline = nil
+		return
+	}
+	cp := *b
+	cp.BGImage = append([]uint16(nil), b.BGImage...)
+	d.baseline = &cp
+}
+
+// ExportBaseline returns a copy of the current calibration baseline if it was
+// captured on a clean empty pad (low background variance).
+func (d *Driver) ExportBaseline() *CalibBaseline {
+	if !d.initialized || len(d.bgImage) == 0 || d.calibInfo.BGStddev > maxCleanBGStddev {
+		return nil
+	}
+	return &CalibBaseline{
+		SensorID: d.sensor.ID,
+		GDAC:     d.calibInfo.GDAC,
+		BGImage:  append([]uint16(nil), d.bgImage...),
+		BGMean:   d.calibInfo.BGMean,
+		BGStddev: d.calibInfo.BGStddev,
+	}
+}
 
 // Close releases underlying SPI and HID resources.
 func (d *Driver) Close() error {
@@ -283,11 +326,91 @@ func (d *Driver) Init(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("capturing background image: %w", err)
 	}
+	bgStd := stddevU16(bg)
+	// Detect if a finger was touching the sensor during calibration (high ridge
+	// variance or GDAC jumped far off the clean empty-pad baseline).
+	fingerDuringCalib := bgStd > maxCleanBGStddev
+	if !fingerDuringCalib && d.baseline != nil && d.baseline.SensorID == d.sensor.ID && d.sensor.ID == 0x0e {
+		gdacDiff := int(d.calibInfo.GDAC) - int(d.baseline.GDAC)
+		if gdacDiff < 0 {
+			gdacDiff = -gdacDiff
+		}
+		if gdacDiff > 0x30 {
+			fingerDuringCalib = true
+		}
+	}
+
+	if fingerDuringCalib {
+		if d.baseline != nil && d.baseline.SensorID == d.sensor.ID && len(d.baseline.BGImage) == len(bg) && d.sensor.ID == 0x0e {
+			// Restore known-good empty-pad GDAC + background immediately so the
+			// finger already resting on the pad can be captured right away.
+			if err := d.applyHVGDAC(d.baseline.GDAC); err != nil {
+				return fmt.Errorf("restoring cached HV GDAC: %w", err)
+			}
+			d.bgImage = append([]uint16(nil), d.baseline.BGImage...)
+			d.calibInfo = CalibInfo{
+				GDAC:       d.baseline.GDAC,
+				BGMean:     d.baseline.BGMean,
+				BGStddev:   d.baseline.BGStddev,
+				SensorName: d.sensor.Name,
+				FromCache:  true,
+			}
+			d.initialized = true
+			return nil
+		}
+		// No cached baseline yet: retry calibration a few times while waiting
+		// briefly for the finger to lift so we never poison the baseline.
+		for attempt := 0; attempt < 15 && bgStd > maxCleanBGStddev; attempt++ {
+			if err := sleepCtx(ctx, 150*time.Millisecond); err != nil {
+				return err
+			}
+			if d.sensor.ID == 0x0e {
+				if err := d.calibrateHV(ctx); err != nil {
+					return fmt.Errorf("HV recalibration: %w", err)
+				}
+			}
+			bg, err = d.captureRaw(ctx)
+			if err != nil {
+				return fmt.Errorf("recapturing background image: %w", err)
+			}
+			bgStd = stddevU16(bg)
+		}
+	}
+
 	d.bgImage = bg
 	d.calibInfo.BGMean = meanU16(bg)
+	d.calibInfo.BGStddev = bgStd
 	d.calibInfo.SensorName = d.sensor.Name
+	d.calibInfo.FromCache = false
 	d.initialized = true
 	return nil
+}
+
+func (d *Driver) applyHVGDAC(gdac uint16) error {
+	if err := d.selectPage(0); err != nil {
+		return err
+	}
+	if err := d.writeReg(0x00, 0x5a); err != nil {
+		return err
+	}
+	defer func() { _ = d.writeReg(0x00, 0x00) }()
+	if err := d.writeReg(0x06, uint8((gdac>>2)&0xff)); err != nil {
+		return err
+	}
+	return d.writeReg(0x07, uint8(gdac&3))
+}
+
+func stddevU16(data []uint16) int {
+	if len(data) == 0 {
+		return 0
+	}
+	m := float64(meanU16(data))
+	var sum float64
+	for _, v := range data {
+		d := float64(v) - m
+		sum += d * d
+	}
+	return int(math.Round(math.Sqrt(sum / float64(len(data)))))
 }
 
 func (d *Driver) initOTP(ctx context.Context) error {

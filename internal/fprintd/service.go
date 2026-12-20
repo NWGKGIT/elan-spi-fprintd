@@ -64,6 +64,11 @@ type Service struct {
 	// onEmit observes emitted signals in unit tests when conn == nil.
 	onEmit func(member string, args ...any)
 
+	// Cached clean empty-pad calibration baseline shared across Claims so a
+	// finger resting on the sensor at Claim time never poisons calibration.
+	baselineMu sync.Mutex
+	baseline   *elanspi.CalibBaseline
+
 	dev *Device
 }
 
@@ -363,6 +368,15 @@ func (d *Device) Claim(sender dbus.Sender, username string) *dbus.Error {
 		return dbus.NewError(errInternal, []any{err.Error()})
 	}
 
+	if setter, ok := sensor.(interface{ SetBaseline(*elanspi.CalibBaseline) }); ok {
+		d.svc.baselineMu.Lock()
+		b := d.svc.baseline
+		d.svc.baselineMu.Unlock()
+		if b != nil {
+			setter.SetBaseline(b)
+		}
+	}
+
 	d.mu.Lock()
 	if d.claimedBy != sender {
 		d.mu.Unlock()
@@ -538,9 +552,11 @@ func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Senso
 		d.emit("VerifyStatus", "verify-unknown-error", true)
 		return
 	}
+	d.cacheCleanBaseline(sensor)
 	if c, ok := sensor.(interface{ Calibration() elanspi.CalibInfo }); ok {
 		cal := c.Calibration()
-		log.Printf("elan-spi-fprintd: ready (%s gdac=0x%04x bg_mean=%d)", cal.SensorName, cal.GDAC, cal.BGMean)
+		log.Printf("elan-spi-fprintd: ready (%s gdac=0x%04x bg_mean=%d bg_std=%d cached=%v)",
+			cal.SensorName, cal.GDAC, cal.BGMean, cal.BGStddev, cal.FromCache)
 	}
 	if d.svc.conn != nil {
 		select {
@@ -695,9 +711,11 @@ func (d *Device) runEnroll(ctx context.Context, done chan struct{}, sensor Senso
 		d.emit("EnrollStatus", "enroll-unknown-error", true)
 		return
 	}
+	d.cacheCleanBaseline(sensor)
 	if c, ok := sensor.(interface{ Calibration() elanspi.CalibInfo }); ok {
 		cal := c.Calibration()
-		log.Printf("elan-spi-fprintd: enroll ready (%s gdac=0x%04x bg_mean=%d)", cal.SensorName, cal.GDAC, cal.BGMean)
+		log.Printf("elan-spi-fprintd: enroll ready (%s gdac=0x%04x bg_mean=%d bg_std=%d cached=%v)",
+			cal.SensorName, cal.GDAC, cal.BGMean, cal.BGStddev, cal.FromCache)
 	}
 
 	templates := make([]*sigfm.Template, 0, d.svc.stages)
@@ -752,6 +770,41 @@ func (d *Device) runEnroll(ctx context.Context, done chan struct{}, sensor Senso
 
 	log.Printf("elan-spi-fprintd: enrolled %s for %s (%d stages)", fingerName, username, len(templates))
 	d.emit("EnrollStatus", "enroll-completed", true)
+}
+
+// WarmBaseline opens the sensor once at daemon startup (when the pad is idle)
+// to record a verified clean empty-pad GDAC + background snapshot.
+func (s *Service) WarmBaseline(ctx context.Context) {
+	sensor, _, err := s.factory()
+	if err != nil {
+		log.Printf("elan-spi-fprintd: startup baseline warm skipped: %v", err)
+		return
+	}
+	defer sensor.Close()
+	if err := sensor.Init(ctx); err != nil {
+		log.Printf("elan-spi-fprintd: startup baseline warm failed: %v", err)
+		return
+	}
+	s.dev.cacheCleanBaseline(sensor)
+	if c, ok := sensor.(interface{ Calibration() elanspi.CalibInfo }); ok {
+		cal := c.Calibration()
+		log.Printf("elan-spi-fprintd: startup baseline cached (%s gdac=0x%04x bg_mean=%d bg_std=%d)",
+			cal.SensorName, cal.GDAC, cal.BGMean, cal.BGStddev)
+	}
+}
+
+func (d *Device) cacheCleanBaseline(sensor Sensor) {
+	exporter, ok := sensor.(interface{ ExportBaseline() *elanspi.CalibBaseline })
+	if !ok {
+		return
+	}
+	b := exporter.ExportBaseline()
+	if b == nil {
+		return
+	}
+	d.svc.baselineMu.Lock()
+	d.svc.baseline = b
+	d.svc.baselineMu.Unlock()
 }
 
 func (d *Device) EnrollStop(sender dbus.Sender) *dbus.Error {

@@ -894,6 +894,12 @@ func cmdDaemon(args []string) error {
 	}
 	defer svc.Close()
 
+	// Warm a clean empty-pad calibration baseline at startup so a finger already
+	// touching the sensor when sudo/lock claims it can never poison calibration.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	svc.WarmBaseline(warmCtx)
+	warmCancel()
+
 	log.Printf("elan-spi-fprintd: listening on system D-Bus as %s (sensor=%s, spidev=%s, hid=%s, threshold=%d)",
 		fprintd.BusName, info.ACPIID, info.SPIDevPath, info.HIDDevPath, *threshold)
 

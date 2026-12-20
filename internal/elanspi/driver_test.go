@@ -289,3 +289,33 @@ func TestCapturePressFullArea(t *testing.T) {
 		t.Fatalf("unexpected events: %v", events)
 	}
 }
+
+func TestInitRestoresBaselineWhenFingerOnSensor(t *testing.T) {
+	bgVal := uint16(3000)
+	// First driver calibrates on an empty pad and exports clean baseline.
+	cleanMock := newMockEFSA80SC([][]uint16{makeUniformFrame(bgVal)})
+	cleanDrv := NewDriver(cleanMock, cleanMock, hw.Rotation90Right)
+	cleanDrv.resetDelay = 0
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cleanDrv.Init(ctx); err != nil {
+		t.Fatalf("clean Init: %v", err)
+	}
+	base := cleanDrv.ExportBaseline()
+	if base == nil || base.BGStddev != 0 {
+		t.Fatalf("expected clean baseline, got %+v", base)
+	}
+
+	// Second driver starts with a finger ALREADY touching the pad (high ridge stddev).
+	fingerMock := newMockEFSA80SC([][]uint16{makeRidgeFrame(bgVal, 0)})
+	fingerDrv := NewDriver(fingerMock, fingerMock, hw.Rotation90Right)
+	fingerDrv.resetDelay = 0
+	fingerDrv.SetBaseline(base)
+	if err := fingerDrv.Init(ctx); err != nil {
+		t.Fatalf("finger-on-pad Init: %v", err)
+	}
+	cal := fingerDrv.Calibration()
+	if !cal.FromCache || cal.GDAC != base.GDAC || cal.BGMean != base.BGMean {
+		t.Fatalf("expected cached baseline restore, got %+v (want gdac=0x%04x)", cal, base.GDAC)
+	}
+}
