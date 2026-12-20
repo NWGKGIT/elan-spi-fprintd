@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/NWGKGIT/elan-spi-fprintd/internal/elanspi"
 	"github.com/NWGKGIT/elan-spi-fprintd/internal/sigfm"
@@ -475,12 +476,10 @@ func (d *Device) VerifyStart(sender dbus.Sender, fingerName string) *dbus.Error 
 	d.actionDone = done
 	d.mu.Unlock()
 
-	// Emit VerifyFingerSelected immediately so pam_fprintd prints the prompt
-	// and Omarchy's lock screen marks the reader as reached.
-	d.emit("VerifyFingerSelected", selectedFinger)
-	d.setProp("finger-needed", true)
-
-	go d.runVerify(ctx, done, sensor, enrolledMap)
+	// Do NOT emit VerifyFingerSelected before VerifyStart returns: pam_fprintd
+	// only sets verify_started=true inside VerifyStart's async reply callback,
+	// and discards any VerifyFingerSelected signal delivered earlier.
+	go d.runVerify(ctx, done, sensor, enrolledMap, selectedFinger)
 	return nil
 }
 
@@ -517,7 +516,7 @@ func (d *Device) loadTemplatesForVerify(username, fingerName string) (map[string
 	return out, fingerName, nil
 }
 
-func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Sensor, enrolled map[string][]*sigfm.Template) {
+func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Sensor, enrolled map[string][]*sigfm.Template, selectedFinger string) {
 	defer func() {
 		d.setProp("finger-needed", false)
 		d.setProp("finger-present", false)
@@ -529,6 +528,8 @@ func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Senso
 		close(done)
 	}()
 
+	// Yield briefly so D-Bus flushes VerifyStart's method return before we
+	// emit VerifyFingerSelected (even when sensor.Init is already cached).
 	if err := sensor.Init(ctx); err != nil {
 		if ctx.Err() != nil {
 			return
@@ -537,6 +538,19 @@ func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Senso
 		d.emit("VerifyStatus", "verify-unknown-error", true)
 		return
 	}
+	if c, ok := sensor.(interface{ Calibration() elanspi.CalibInfo }); ok {
+		cal := c.Calibration()
+		log.Printf("elan-spi-fprintd: ready (%s gdac=0x%04x bg_mean=%d)", cal.SensorName, cal.GDAC, cal.BGMean)
+	}
+	if d.svc.conn != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	d.setProp("finger-needed", true)
+	d.emit("VerifyFingerSelected", selectedFinger)
 
 	for {
 		if ctx.Err() != nil {
@@ -572,22 +586,22 @@ func (d *Device) runVerify(ctx context.Context, done chan struct{}, sensor Senso
 			continue
 		}
 
-		bestScore := 0
+		var best sigfm.MatchStats
 		bestFinger := ""
 		for finger, tpls := range enrolled {
 			for _, tpl := range tpls {
-				score := sigfm.MatchScoreSymmetric(probe, tpl)
-				if score > bestScore {
-					bestScore = score
+				st := sigfm.MatchStatsSymmetric(probe, tpl)
+				if st.Score > best.Score || (st.Score == best.Score && st.RigidInliers > best.RigidInliers) {
+					best = st
 					bestFinger = finger
 				}
 			}
 		}
 
-		log.Printf("elan-spi-fprintd: verify score=%d (threshold=%d, finger=%s, keypoints=%d)",
-			bestScore, d.svc.threshold, bestFinger, len(probe.Keypoints))
+		log.Printf("elan-spi-fprintd: verify score=%d (inliers=%d sigfm=%d ratio=%d threshold=%d finger=%s keypoints=%d)",
+			best.Score, best.RigidInliers, best.SIGFMScore, best.RatioPassed, d.svc.threshold, bestFinger, len(probe.Keypoints))
 
-		if bestScore >= d.svc.threshold {
+		if best.Score >= d.svc.threshold {
 			d.emit("VerifyStatus", "verify-match", true)
 		} else {
 			d.emit("VerifyStatus", "verify-no-match", true)

@@ -230,7 +230,12 @@ func (d *Driver) Probe(ctx context.Context, doReset bool) (*ProbeResult, error) 
 }
 
 // Init resets, identifies, calibrates the sensor, and captures the baseline background image.
+// Calling Init on an already-initialized driver is a no-op so retries within the
+// same D-Bus Claim never re-calibrate onto a lifting finger.
 func (d *Driver) Init(ctx context.Context) error {
+	if d.initialized {
+		return nil
+	}
 	probe, err := d.Probe(ctx, true)
 	if err != nil {
 		return err
