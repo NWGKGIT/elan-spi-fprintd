@@ -889,16 +889,16 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Warm a clean empty-pad calibration baseline BEFORE exporting on D-Bus so
+	// no client Claim can ever race with startup calibration on /dev/spidev.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	svc.WarmBaseline(warmCtx)
+	warmCancel()
+
 	if err := svc.Export(); err != nil {
 		return err
 	}
 	defer svc.Close()
-
-	// Warm a clean empty-pad calibration baseline at startup so a finger already
-	// touching the sensor when sudo/lock claims it can never poison calibration.
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	svc.WarmBaseline(warmCtx)
-	warmCancel()
 
 	log.Printf("elan-spi-fprintd: listening on system D-Bus as %s (sensor=%s, spidev=%s, hid=%s, threshold=%d)",
 		fprintd.BusName, info.ACPIID, info.SPIDevPath, info.HIDDevPath, *threshold)
